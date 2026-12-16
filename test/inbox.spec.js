@@ -357,6 +357,38 @@ describe('list_comments action', () => {
     expect(inboxRowFor('1001')[9]).toBe('2000');
   });
 
+  it('keeps stored comments the X sources no longer return', () => {
+    // A stored, still-unreplied comment newer than everything the
+    // API returns now (e.g. its author account disappeared): it
+    // must stay visible instead of vanishing from the inbox.
+    seedInbox([
+      [
+        '1005',
+        '444',
+        'carol',
+        'Carol C',
+        '@freddiefujiwara stored only',
+        hoursAgo(1),
+        '900',
+        '900',
+        'new',
+        '',
+        hoursAgo(1),
+        hoursAgo(1),
+        'reply',
+      ],
+    ]);
+    routeFetch();
+    const out = post({ idToken: 'good', action: 'list_comments' });
+    expect(out.ok).toBe(true);
+    expect(out.comments.map((c) => c.comment_id)).toEqual(['1005', '1004', '1001']);
+    expect(out.comments[0]).toMatchObject({
+      author_username: 'carol',
+      status: 'new',
+      kind: 'reply',
+    });
+  });
+
   it('degrades to mentions with a note when the search endpoint fails', () => {
     routeFetch({
       search: () =>

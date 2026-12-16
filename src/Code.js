@@ -1492,6 +1492,45 @@ export function upsertInboxComments(comments) {
     .filter((merged) => merged !== null);
 }
 
+// How many stored inbox rows list_comments merges back in. The X
+// sources only return a recent window (mentions max 100, reply
+// search 7 days), so a stored comment the API stops returning —
+// e.g. its author account disappears — would otherwise vanish
+// from the inbox while still sitting unreplied in the sheet.
+export const INBOX_STORED_LIMIT = 200;
+
+/**
+ * Reads stored inbox rows back as comments, newest first, capped
+ * at INBOX_STORED_LIMIT. Storage failures degrade to an empty
+ * list (the freshly collected comments still go out).
+ */
+export function readStoredInboxComments() {
+  try {
+    const values = getInboxSheet().getDataRange().getValues();
+    const cell = (row, col) => xTextOr_(row[col - 1], '');
+    return values
+      .slice(1)
+      .filter((row) => row && row[0] != null && row[0] !== '')
+      .map((row) => ({
+        comment_id: String(row[0]),
+        author_id: cell(row, 2),
+        author_username: cell(row, 3),
+        author_name: cell(row, 4),
+        text: cell(row, 5),
+        created_at: cell(row, 6),
+        in_reply_to_tweet_id: cell(row, 7),
+        conversation_id: cell(row, 8),
+        status: cell(row, INBOX_COL_STATUS) || 'new',
+        our_reply_id: cell(row, INBOX_COL_OUR_REPLY_ID),
+        kind: cell(row, INBOX_COL_KIND),
+      }))
+      .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0))
+      .slice(0, INBOX_STORED_LIMIT);
+  } catch (e) {
+    return [];
+  }
+}
+
 function publicInboxComment_(comment) {
   return {
     comment_id: comment.comment_id,
@@ -1651,8 +1690,17 @@ export function listComments() {
   }
 
   const stored = upsertInboxComments([...byId.values()]);
-  stored.sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
-  const result = { ok: true, comments: stored.map(publicInboxComment_) };
+  // Merge the stored rows back in: a comment the X sources no
+  // longer return (outside the mentions window, older than the
+  // 7-day reply search, or its author account gone) must stay
+  // visible while it sits in the sheet. Freshly collected rows
+  // win over their stored copies.
+  const mergedById = new Map();
+  readStoredInboxComments().forEach((comment) => mergedById.set(comment.comment_id, comment));
+  stored.forEach((comment) => mergedById.set(comment.comment_id, comment));
+  const merged = [...mergedById.values()];
+  merged.sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
+  const result = { ok: true, comments: merged.map(publicInboxComment_) };
   if (notes.length > 0) {
     result.note = notes.join('; ');
   }
