@@ -331,7 +331,7 @@ export function getCredentials() {
 }
 
 function fetchJson(url, options) {
-  const response = UrlFetchApp.fetch(url, { ...options, muteHttpExceptions: true });
+  const response = meteredFetch_(url, { ...options, muteHttpExceptions: true });
   const code = response.getResponseCode();
   const text = response.getContentText();
   let json = null;
@@ -2427,7 +2427,11 @@ function withShare_(result, shareSession) {
  * Health check.
  */
 export function doGet() {
-  return jsonOutput({ ok: true, service: 'tweet-gas', time: new Date().toISOString() });
+  try {
+    return jsonOutput({ ok: true, service: 'tweet-gas', time: new Date().toISOString() });
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
 }
 
 /**
@@ -2460,7 +2464,24 @@ export function doGet() {
  */
 export function doPost(e) {
   try {
+    return doPostInner_(e);
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
+}
+
+function doPostInner_(e) {
+  try {
     const body = JSON.parse(e.postData.contents);
+    // UrlFetch counts are owner-only: a verified owner ID token or a
+    // live owner session. Share links and the sync token do not
+    // unlock them.
+    if (body.action === 'urlfetch_stats') {
+      if (verifyIdToken(body.idToken) || validateOwnerToken(body.session_token)) {
+        return jsonOutput({ ok: true, counts: urlFetchStats_() });
+      }
+      return unauthorizedResponse_();
+    }
     // Machine-to-machine sync (social-gas): the sync token is
     // checked before every other credential, and it unlocks the
     // read-only sns_snapshot action only — the same scoping
@@ -2628,6 +2649,14 @@ export function doPost(e) {
  * Manual smoke test from the Apps Script editor: posts a marked test tweet.
  */
 export function postTestTweet() {
+  try {
+    return postTestTweetInner_();
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
+}
+
+function postTestTweetInner_() {
   const stamp = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm:ss');
   const result = postTweet(`テスト投稿です（tweet-gas 動作確認 ${stamp}）`);
   Logger.log(JSON.stringify(result));
@@ -2702,6 +2731,14 @@ export function summarizeDmProbeResponse(code, text) {
  * return value and the log sheet.
  */
 export function probeDmAccess() {
+  try {
+    return probeDmAccessInner_();
+  } finally {
+    flushUrlFetchCountAtExit_();
+  }
+}
+
+function probeDmAccessInner_() {
   if (isDryRun_()) {
     const result = { dry_run: true };
     Logger.log(JSON.stringify(result));
@@ -2713,7 +2750,7 @@ export function probeDmAccess() {
     { method: 'GET', baseUrl: DM_EVENTS_URL, query },
     credentials
   );
-  const response = UrlFetchApp.fetch(`${DM_EVENTS_URL}?max_results=1`, {
+  const response = meteredFetch_(`${DM_EVENTS_URL}?max_results=1`, {
     method: 'get',
     headers: { Authorization: authorization },
     muteHttpExceptions: true,
@@ -2725,4 +2762,129 @@ export function probeDmAccess() {
   logToSheet('probe_dm_access', { status: result.status, ok: result.ok });
   Logger.log(JSON.stringify(result));
   return result;
+}
+
+// --- UrlFetch usage meter ---
+// Counts UrlFetchApp.fetch/fetchAll per Pacific-time day in script
+// properties (urlfetch_count_YYYY-MM-DD, 14 days kept). Counts are
+// accumulated in execution memory (pending) and flushed to script
+// properties only when pending reaches 50, when a fetch happens at
+// least 10 seconds after the first pending count and pending is at
+// least 20, before the stats are read (regardless of the pending
+// count), or at the exit of a main entry point when pending is at
+// least 20 (flushUrlFetchCountAtExit_ in a finally block).
+// Best-effort, deliberately under-counting: an execution that ends
+// with fewer than 20 pending fetches drops them instead of writing
+// script properties, so a single-fetch execution never pays a
+// property read/write for metering, and a flush that cannot take
+// the script lock promptly drops its count too. The totals are
+// therefore a lower bound, most visibly for apps made of many small
+// executions; they exist to find the heavy UrlFetch consumers, not
+// as exact accounting. One flush is one getProperty + one
+// setProperty for the day key (plus pruning of day keys older than
+// 14 days), taken under LockService.getScriptLock() so concurrent
+// executions cannot overwrite each other's increment. Metering
+// failures are swallowed and never block the real request. Reading
+// the counts (action=urlfetch_stats) is wired inside each app's
+// owner authentication; there is no unauthenticated stats response
+// here.
+var urlFetchPending_ = 0;
+var urlFetchPendingSince_ = 0;
+var urlFetchPendingDate_ = '';
+export function urlFetchPacificDate_(date) {
+  date = date || new Date();
+  try {
+    if (typeof Utilities !== 'undefined' && Utilities && Utilities.formatDate) {
+      return Utilities.formatDate(date, 'America/Los_Angeles', 'yyyy-MM-dd');
+    }
+  } catch (e) { /* fall through */ }
+  var parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+  var part = function (t) { return parts.find(function (p) { return p.type === t; }).value; };
+  return part('year') + '-' + part('month') + '-' + part('day');
+}
+export function flushUrlFetchCount_() {
+  var lock = null;
+  try {
+    if (!urlFetchPending_) return;
+    var n = urlFetchPending_;
+    var date = urlFetchPendingDate_;
+    urlFetchPending_ = 0;
+    urlFetchPendingSince_ = 0;
+    urlFetchPendingDate_ = '';
+    if (typeof LockService !== 'undefined' && LockService) {
+      lock = LockService.getScriptLock();
+      // Short wait only: metering must not stall the real work, and
+      // a count dropped here is part of the best-effort under-count
+      // described above.
+      if (!lock.tryLock(1000)) return;
+    }
+    try {
+      var props = PropertiesService.getScriptProperties();
+      var key = 'urlfetch_count_' + date;
+      var current = parseInt(props.getProperty(key), 10);
+      props.setProperty(key, String((isFinite(current) && current > 0 ? current : 0) + n));
+      if (props.getProperties && props.deleteProperty) {
+        var cutoffDate = new Date(date + 'T00:00:00Z');
+        cutoffDate.setUTCDate(cutoffDate.getUTCDate() - 13);
+        var cutoff = cutoffDate.toISOString().slice(0, 10);
+        Object.keys(props.getProperties()).forEach(function (k) {
+          var m = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+          if (m && m[1] < cutoff) props.deleteProperty(k);
+        });
+      }
+    } finally {
+      if (lock) lock.releaseLock();
+    }
+  } catch (e) { /* metering only */ }
+}
+export function flushUrlFetchCountAtExit_() {
+  if (urlFetchPending_ < 20) {
+    // Drop small executions: no property read/write at exit (see
+    // the under-counting note above).
+    urlFetchPending_ = 0;
+    urlFetchPendingSince_ = 0;
+    urlFetchPendingDate_ = '';
+    return;
+  }
+  flushUrlFetchCount_();
+}
+export function recordUrlFetch_(count) {
+  try {
+    var n = Math.floor(Number(count == null ? 1 : count));
+    if (!isFinite(n) || n <= 0) return;
+    var now = Date.now();
+    var today = urlFetchPacificDate_();
+    if (urlFetchPending_ > 0 && urlFetchPendingDate_ !== today) {
+      flushUrlFetchCount_();
+    }
+    if (urlFetchPending_ === 0) {
+      urlFetchPendingSince_ = now;
+      urlFetchPendingDate_ = today;
+    }
+    urlFetchPending_ += n;
+    if (urlFetchPending_ >= 50 ||
+        (urlFetchPending_ >= 20 && now - urlFetchPendingSince_ >= 10000)) {
+      flushUrlFetchCount_();
+    }
+  } catch (e) { /* metering only */ }
+}
+export function meteredFetch_() {
+  recordUrlFetch_(1);
+  return UrlFetchApp.fetch.apply(UrlFetchApp, arguments);
+}
+export function meteredFetchAll_(requests) {
+  recordUrlFetch_(requests && requests.length ? requests.length : 0);
+  return UrlFetchApp.fetchAll(requests);
+}
+export function urlFetchStats_() {
+  flushUrlFetchCount_();
+  var counts = {};
+  try {
+    var all = PropertiesService.getScriptProperties().getProperties();
+    Object.keys(all).forEach(function (k) {
+      var m = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+      if (m) counts[m[1]] = parseInt(all[k], 10) || 0;
+    });
+  } catch (e) { /* empty */ }
+  return counts;
 }
