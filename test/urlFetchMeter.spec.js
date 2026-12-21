@@ -145,7 +145,10 @@ afterEach(() => {
   vi.resetModules();
 });
 
-describe('urlFetch meter pending/flush', () => {
+// Each test dynamically imports a fresh copy of Code.js to reset
+// the in-memory pending counts; on slow CI runners that import can
+// exceed the default test timeout, so allow more time.
+describe('urlFetch meter pending/flush', { timeout: 20000 }, () => {
   it('accumulates in memory and writes once on flush', async () => {
     const Code = await load();
     Code.recordUrlFetch_(1);
@@ -310,7 +313,7 @@ describe('urlFetch meter pending/flush', () => {
   });
 });
 
-describe('urlfetch_stats auth (tweet-gas)', () => {
+describe('urlfetch_stats auth (tweet-gas)', { timeout: 20000 }, () => {
   const post = (Code, body) => parse(Code.doPost({ postData: { contents: JSON.stringify(body) } }));
 
   it('rejects unauthenticated, share-link and sync-token reads', async () => {
