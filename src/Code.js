@@ -2427,7 +2427,11 @@ function withShare_(result, shareSession) {
  * Health check.
  */
 export function doGet() {
-  return jsonOutput({ ok: true, service: 'tweet-gas', time: new Date().toISOString() });
+  try {
+    return jsonOutput({ ok: true, service: 'tweet-gas', time: new Date().toISOString() });
+  } finally {
+    flushUrlFetchCount_();
+  }
 }
 
 /**
@@ -2459,9 +2463,25 @@ export function doGet() {
  * { ok: false, error }.
  */
 export function doPost(e) {
-  var __stats = urlFetchStatsResponse_(e); if (__stats) return __stats;
+  try {
+    return doPostInner_(e);
+  } finally {
+    flushUrlFetchCount_();
+  }
+}
+
+function doPostInner_(e) {
   try {
     const body = JSON.parse(e.postData.contents);
+    // UrlFetch counts are owner-only: a verified owner ID token or a
+    // live owner session. Share links and the sync token do not
+    // unlock them.
+    if (body.action === 'urlfetch_stats') {
+      if (verifyIdToken(body.idToken) || validateOwnerToken(body.session_token)) {
+        return jsonOutput({ ok: true, counts: urlFetchStats_() });
+      }
+      return unauthorizedResponse_();
+    }
     // Machine-to-machine sync (social-gas): the sync token is
     // checked before every other credential, and it unlocks the
     // read-only sns_snapshot action only — the same scoping
@@ -2629,6 +2649,14 @@ export function doPost(e) {
  * Manual smoke test from the Apps Script editor: posts a marked test tweet.
  */
 export function postTestTweet() {
+  try {
+    return postTestTweetInner_();
+  } finally {
+    flushUrlFetchCount_();
+  }
+}
+
+function postTestTweetInner_() {
   const stamp = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy-MM-dd HH:mm:ss');
   const result = postTweet(`テスト投稿です（tweet-gas 動作確認 ${stamp}）`);
   Logger.log(JSON.stringify(result));
@@ -2703,6 +2731,14 @@ export function summarizeDmProbeResponse(code, text) {
  * return value and the log sheet.
  */
 export function probeDmAccess() {
+  try {
+    return probeDmAccessInner_();
+  } finally {
+    flushUrlFetchCount_();
+  }
+}
+
+function probeDmAccessInner_() {
   if (isDryRun_()) {
     const result = { dry_run: true };
     Logger.log(JSON.stringify(result));
@@ -2730,9 +2766,21 @@ export function probeDmAccess() {
 
 // --- UrlFetch usage meter ---
 // Counts UrlFetchApp.fetch/fetchAll per Pacific-time day in script
-// properties (urlfetch_count_YYYY-MM-DD, 14 days kept). Best-effort:
-// metering failures never block the real request.
-function urlFetchPacificDate_(date) {
+// properties (urlfetch_count_YYYY-MM-DD, 14 days kept). Counts are
+// accumulated in execution memory (pending) and flushed to script
+// properties only when pending reaches 50, when a fetch happens at
+// least 10 seconds after the first pending count, before the stats
+// are read, or at the exit of a main entry point
+// (flushUrlFetchCount_ in a finally block). One flush is one
+// getProperty + one setProperty for the day key (plus pruning of
+// day keys older than 14 days). Best-effort: metering failures are
+// swallowed and never block the real request. Reading the counts
+// (action=urlfetch_stats) is wired inside each app's owner
+// authentication; there is no unauthenticated stats response here.
+var urlFetchPending_ = 0;
+var urlFetchPendingSince_ = 0;
+var urlFetchPendingDate_ = '';
+export function urlFetchPacificDate_(date) {
   date = date || new Date();
   try {
     if (typeof Utilities !== 'undefined' && Utilities && Utilities.formatDate) {
@@ -2743,17 +2791,20 @@ function urlFetchPacificDate_(date) {
   var part = function (t) { return parts.find(function (p) { return p.type === t; }).value; };
   return part('year') + '-' + part('month') + '-' + part('day');
 }
-function recordUrlFetch_(count) {
+export function flushUrlFetchCount_() {
   try {
-    var n = Math.floor(Number(count == null ? 1 : count));
-    if (!isFinite(n) || n <= 0) return;
+    if (!urlFetchPending_) return;
+    var n = urlFetchPending_;
+    var date = urlFetchPendingDate_;
+    urlFetchPending_ = 0;
+    urlFetchPendingSince_ = 0;
+    urlFetchPendingDate_ = '';
     var props = PropertiesService.getScriptProperties();
-    var today = urlFetchPacificDate_();
-    var key = 'urlfetch_count_' + today;
+    var key = 'urlfetch_count_' + date;
     var current = parseInt(props.getProperty(key), 10);
     props.setProperty(key, String((isFinite(current) && current > 0 ? current : 0) + n));
     if (props.getProperties && props.deleteProperty) {
-      var cutoffDate = new Date(today + 'T00:00:00Z');
+      var cutoffDate = new Date(date + 'T00:00:00Z');
       cutoffDate.setUTCDate(cutoffDate.getUTCDate() - 13);
       var cutoff = cutoffDate.toISOString().slice(0, 10);
       Object.keys(props.getProperties()).forEach(function (k) {
@@ -2763,15 +2814,35 @@ function recordUrlFetch_(count) {
     }
   } catch (e) { /* metering only */ }
 }
-function meteredFetch_() {
+export function recordUrlFetch_(count) {
+  try {
+    var n = Math.floor(Number(count == null ? 1 : count));
+    if (!isFinite(n) || n <= 0) return;
+    var now = Date.now();
+    var today = urlFetchPacificDate_();
+    if (urlFetchPending_ > 0 && urlFetchPendingDate_ !== today) {
+      flushUrlFetchCount_();
+    }
+    if (urlFetchPending_ === 0) {
+      urlFetchPendingSince_ = now;
+      urlFetchPendingDate_ = today;
+    }
+    urlFetchPending_ += n;
+    if (urlFetchPending_ >= 50 || now - urlFetchPendingSince_ >= 10000) {
+      flushUrlFetchCount_();
+    }
+  } catch (e) { /* metering only */ }
+}
+export function meteredFetch_() {
   recordUrlFetch_(1);
   return UrlFetchApp.fetch.apply(UrlFetchApp, arguments);
 }
-function meteredFetchAll_(requests) {
+export function meteredFetchAll_(requests) {
   recordUrlFetch_(requests && requests.length ? requests.length : 0);
   return UrlFetchApp.fetchAll(requests);
 }
-function urlFetchStats_() {
+export function urlFetchStats_() {
+  flushUrlFetchCount_();
   var counts = {};
   try {
     var all = PropertiesService.getScriptProperties().getProperties();
@@ -2781,13 +2852,4 @@ function urlFetchStats_() {
     });
   } catch (e) { /* empty */ }
   return counts;
-}
-function urlFetchStatsResponse_(e) {
-  var action = e && e.parameter && e.parameter.action;
-  if (!action && e && e.postData && e.postData.contents) {
-    try { action = JSON.parse(e.postData.contents).action; } catch (err) { /* ignore */ }
-  }
-  if (action !== 'urlfetch_stats') return null;
-  return ContentService.createTextOutput(JSON.stringify({ ok: true, counts: urlFetchStats_() }))
-    .setMimeType(ContentService.MimeType.JSON);
 }
