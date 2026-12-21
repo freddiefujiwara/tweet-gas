@@ -331,7 +331,7 @@ export function getCredentials() {
 }
 
 function fetchJson(url, options) {
-  const response = UrlFetchApp.fetch(url, { ...options, muteHttpExceptions: true });
+  const response = meteredFetch_(url, { ...options, muteHttpExceptions: true });
   const code = response.getResponseCode();
   const text = response.getContentText();
   let json = null;
@@ -2459,6 +2459,7 @@ export function doGet() {
  * { ok: false, error }.
  */
 export function doPost(e) {
+  var __stats = urlFetchStatsResponse_(e); if (__stats) return __stats;
   try {
     const body = JSON.parse(e.postData.contents);
     // Machine-to-machine sync (social-gas): the sync token is
@@ -2713,7 +2714,7 @@ export function probeDmAccess() {
     { method: 'GET', baseUrl: DM_EVENTS_URL, query },
     credentials
   );
-  const response = UrlFetchApp.fetch(`${DM_EVENTS_URL}?max_results=1`, {
+  const response = meteredFetch_(`${DM_EVENTS_URL}?max_results=1`, {
     method: 'get',
     headers: { Authorization: authorization },
     muteHttpExceptions: true,
@@ -2725,4 +2726,68 @@ export function probeDmAccess() {
   logToSheet('probe_dm_access', { status: result.status, ok: result.ok });
   Logger.log(JSON.stringify(result));
   return result;
+}
+
+// --- UrlFetch usage meter ---
+// Counts UrlFetchApp.fetch/fetchAll per Pacific-time day in script
+// properties (urlfetch_count_YYYY-MM-DD, 14 days kept). Best-effort:
+// metering failures never block the real request.
+function urlFetchPacificDate_(date) {
+  date = date || new Date();
+  try {
+    if (typeof Utilities !== 'undefined' && Utilities && Utilities.formatDate) {
+      return Utilities.formatDate(date, 'America/Los_Angeles', 'yyyy-MM-dd');
+    }
+  } catch (e) { /* fall through */ }
+  var parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+  var part = function (t) { return parts.find(function (p) { return p.type === t; }).value; };
+  return part('year') + '-' + part('month') + '-' + part('day');
+}
+function recordUrlFetch_(count) {
+  try {
+    var n = Math.floor(Number(count == null ? 1 : count));
+    if (!isFinite(n) || n <= 0) return;
+    var props = PropertiesService.getScriptProperties();
+    var today = urlFetchPacificDate_();
+    var key = 'urlfetch_count_' + today;
+    var current = parseInt(props.getProperty(key), 10);
+    props.setProperty(key, String((isFinite(current) && current > 0 ? current : 0) + n));
+    if (props.getProperties && props.deleteProperty) {
+      var cutoffDate = new Date(today + 'T00:00:00Z');
+      cutoffDate.setUTCDate(cutoffDate.getUTCDate() - 13);
+      var cutoff = cutoffDate.toISOString().slice(0, 10);
+      Object.keys(props.getProperties()).forEach(function (k) {
+        var m = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+        if (m && m[1] < cutoff) props.deleteProperty(k);
+      });
+    }
+  } catch (e) { /* metering only */ }
+}
+function meteredFetch_() {
+  recordUrlFetch_(1);
+  return UrlFetchApp.fetch.apply(UrlFetchApp, arguments);
+}
+function meteredFetchAll_(requests) {
+  recordUrlFetch_(requests && requests.length ? requests.length : 0);
+  return UrlFetchApp.fetchAll(requests);
+}
+function urlFetchStats_() {
+  var counts = {};
+  try {
+    var all = PropertiesService.getScriptProperties().getProperties();
+    Object.keys(all).forEach(function (k) {
+      var m = k.match(/^urlfetch_count_(\d{4}-\d{2}-\d{2})$/);
+      if (m) counts[m[1]] = parseInt(all[k], 10) || 0;
+    });
+  } catch (e) { /* empty */ }
+  return counts;
+}
+function urlFetchStatsResponse_(e) {
+  var action = e && e.parameter && e.parameter.action;
+  if (!action && e && e.postData && e.postData.contents) {
+    try { action = JSON.parse(e.postData.contents).action; } catch (err) { /* ignore */ }
+  }
+  if (action !== 'urlfetch_stats') return null;
+  return ContentService.createTextOutput(JSON.stringify({ ok: true, counts: urlFetchStats_() }))
+    .setMimeType(ContentService.MimeType.JSON);
 }
