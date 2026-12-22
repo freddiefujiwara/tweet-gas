@@ -21,6 +21,12 @@
  *   action, authorized by the SYNC_TOKEN script property — the same
  *   sync-token pattern alarm-gas uses for the time-table sync. The
  *   X keys stay in this project; social-gas never holds them.
+ * - One more read-only exception: the UrlFetch daily consumption
+ *   counts ("urlfetch_stats") can be read with the dedicated
+ *   URLFETCH_STATS_TOKEN script property (same pattern as
+ *   statusboard-gas / ai-gas), so a collector can poll them without
+ *   a live owner session. It fails closed while unset and opens
+ *   nothing else.
  */
 
 export const API_BASE = 'https://api.twitter.com/2';
@@ -564,6 +570,32 @@ export function validateSyncToken(token) {
   }
   const expected = PropertiesService.getScriptProperties().getProperty('SYNC_TOKEN');
   return !!expected && String(token) === expected;
+}
+
+// --- UrlFetch stats token (collector) ---
+// The dedicated stats-only token for action=urlfetch_stats, kept
+// only in the URLFETCH_STATS_TOKEN script property, never in code
+// (same pattern as statusboard-gas / ai-gas). A collector holding
+// only that token can read the UrlFetch daily consumption counts
+// without a live owner session / ID token, and the token opens
+// nothing else: it is checked only inside the urlfetch_stats
+// branches below. It fails closed while the property is unset or
+// empty; owner authentication keeps working as before. The share
+// link and the sync token still do not unlock the counts.
+function validateUrlFetchStatsToken(token) {
+  if (typeof token !== 'string' || !token) {
+    return false;
+  }
+  const expected = PropertiesService.getScriptProperties()
+    .getProperty('URLFETCH_STATS_TOKEN');
+  if (!expected || token.length !== expected.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= token.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 // How many of the owner's newest posts the SNS snapshot carries.
@@ -2424,10 +2456,21 @@ function withShare_(result, shareSession) {
 }
 
 /**
- * Health check.
+ * Health check. The one exception is
+ * GET ?action=urlfetch_stats&token=<URLFETCH_STATS_TOKEN>, which
+ * serves the UrlFetch counts behind the dedicated stats-only
+ * token (see validateUrlFetchStatsToken); every other GET keeps
+ * answering the plain health check.
  */
-export function doGet() {
+export function doGet(e) {
   try {
+    const params = (e && e.parameter) || {};
+    if (params.action === 'urlfetch_stats') {
+      if (!validateUrlFetchStatsToken(params.token)) {
+        return jsonOutput({ ok: false, error: 'unauthorized' });
+      }
+      return jsonOutput({ ok: true, counts: urlFetchStats_() });
+    }
     return jsonOutput({ ok: true, service: 'tweet-gas', time: new Date().toISOString() });
   } finally {
     flushUrlFetchCountAtExit_();
@@ -2448,6 +2491,10 @@ export function doGet() {
  *   returns its expiry as { ok, _share: { expires_at } }.
  * - { sync_token, action: "sns_snapshot" }  -> the X numbers for
  *   social-gas (machine-to-machine; see the sync token section).
+ * - { token, action: "urlfetch_stats" }     -> the UrlFetch counts
+ *   behind the dedicated URLFETCH_STATS_TOKEN (also readable by
+ *   owner ID token / owner session, and by GET with the stats
+ *   token only).
  * - { idToken|share_token, action: "list_comments" } -> comments on
  *   the owner's posts, collected into the "inbox" sheet.
  * - { idToken|share_token, action: "reply_comment", comment_id,
@@ -2473,11 +2520,14 @@ export function doPost(e) {
 function doPostInner_(e) {
   try {
     const body = JSON.parse(e.postData.contents);
-    // UrlFetch counts are owner-only: a verified owner ID token or a
-    // live owner session. Share links and the sync token do not
-    // unlock them.
+    // UrlFetch counts: the dedicated URLFETCH_STATS_TOKEN, a
+    // verified owner ID token, or a live owner session. Share
+    // links and the sync token do not unlock them, and the stats
+    // token is checked only here, so it opens nothing else.
     if (body.action === 'urlfetch_stats') {
-      if (verifyIdToken(body.idToken) || validateOwnerToken(body.session_token)) {
+      if (validateUrlFetchStatsToken(body.token)
+        || verifyIdToken(body.idToken)
+        || validateOwnerToken(body.session_token)) {
         return jsonOutput({ ok: true, counts: urlFetchStats_() });
       }
       return unauthorizedResponse_();
@@ -2786,8 +2836,9 @@ function probeDmAccessInner_() {
 // executions cannot overwrite each other's increment. Metering
 // failures are swallowed and never block the real request. Reading
 // the counts (action=urlfetch_stats) is wired inside each app's
-// owner authentication; there is no unauthenticated stats response
-// here.
+// owner authentication, or behind the dedicated
+// URLFETCH_STATS_TOKEN where the app has one; there is no
+// unauthenticated stats response here.
 var urlFetchPending_ = 0;
 var urlFetchPendingSince_ = 0;
 var urlFetchPendingDate_ = '';

@@ -3,7 +3,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import crypto from 'node:crypto';
 
 // UrlFetch meter: in-memory pending counts, batched flush to script
-// properties, and owner-only urlfetch_stats reads.
+// properties, and urlfetch_stats reads (owner auth or the dedicated
+// URLFETCH_STATS_TOKEN).
 
 let store;
 let calls;
@@ -450,6 +451,55 @@ describe('urlfetch_stats auth (tweet-gas)', { timeout: 20000 }, () => {
     const Code = await load({ 'urlfetch_count_2026-12-22': '9' });
     expect(post(Code, { action: 'urlfetch_stats', session_token: 'owner-session-token' }))
       .toEqual({ ok: true, counts: { '2026-12-22': 9 } });
+  });
+
+  it('serves urlfetch_stats behind the dedicated URLFETCH_STATS_TOKEN only', async () => {
+    const Code = await load({
+      URLFETCH_STATS_TOKEN: 'dummy-stats-token',
+      'urlfetch_count_2026-12-22': '9',
+    });
+    // POST token field and GET token= both serve the counts.
+    expect(post(Code, { action: 'urlfetch_stats', token: 'dummy-stats-token' }))
+      .toEqual({ ok: true, counts: { '2026-12-22': 9 } });
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    }))).toEqual({ ok: true, counts: { '2026-12-22': 9 } });
+    // Wrong (same length and different length), missing and
+    // non-string tokens are refused on both paths.
+    expect(post(Code, { action: 'urlfetch_stats', token: 'wrong-stats-token' }).ok)
+      .toBe(false);
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'wrong' },
+    }))).toEqual({ ok: false, error: 'unauthorized' });
+    expect(parse(Code.doGet({ parameter: { action: 'urlfetch_stats' } })).ok)
+      .toBe(false);
+    expect(post(Code, { action: 'urlfetch_stats', token: 123 }).ok).toBe(false);
+    expect(post(Code, { action: 'urlfetch_stats', token: '' }).ok).toBe(false);
+    // The stats token opens nothing else: another POST action with
+    // only that token is refused, and a plain GET stays the health
+    // check (no counts leak).
+    expect(post(Code, { action: 'list_comments', token: 'dummy-stats-token' }).ok)
+      .toBe(false);
+    const health = parse(Code.doGet({
+      parameter: { action: 'list_comments', token: 'dummy-stats-token' },
+    }));
+    expect(health.ok).toBe(true);
+    expect(health.service).toBe('tweet-gas');
+    expect(health.counts).toBeUndefined();
+    // While the property is unset the token path fails closed.
+    const unset = await load({ 'urlfetch_count_2026-12-22': '9' });
+    expect(post(unset, { action: 'urlfetch_stats', token: 'dummy-stats-token' }).ok)
+      .toBe(false);
+    expect(parse(unset.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    })).ok).toBe(false);
+    // An empty property fails closed too.
+    const empty = await load({
+      URLFETCH_STATS_TOKEN: '',
+      'urlfetch_count_2026-12-22': '9',
+    });
+    expect(post(empty, { action: 'urlfetch_stats', token: 'dummy-stats-token' }).ok)
+      .toBe(false);
   });
 
   it('drops small pending counts at doGet/doPost exit and flushes 20', async () => {
