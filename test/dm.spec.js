@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import crypto from 'node:crypto';
 import * as Code from '../src/Code.js';
+import { GOOD_ID_TOKEN, TEST_CLIENT_ID, TEST_JWKS } from './helpers/idToken.js';
 
 // --- GAS service mocks (same generic-sheet setup as inbox.spec.js) ------
 
@@ -76,6 +77,8 @@ global.Logger = { log: vi.fn() };
 
 const KEYS = {
   ALLOWED_EMAIL: 'owner@example.com',
+  GOOGLE_CLIENT_ID: TEST_CLIENT_ID,
+  GOOGLE_JWKS_JSON: TEST_JWKS,
   X_CONSUMER_KEY: 'ck',
   X_CONSUMER_SECRET: 'cs',
   X_ACCESS_TOKEN: 'at',
@@ -145,9 +148,6 @@ const DM_PAGE2 = {
 function routeFetch(overrides = {}) {
   mockFetch.mockImplementation((url, options) => {
     const u = String(url);
-    if (u.includes('tokeninfo')) {
-      return fetchResponse(200, { email: 'owner@example.com', email_verified: 'true' });
-    }
     if (u.includes('/dm_conversations/') && options && options.method === 'post') {
       return overrides.dmPost
         ? overrides.dmPost(u, options)
@@ -292,7 +292,7 @@ describe('buildDmConversations', () => {
 describe('list_dms action', () => {
   it('groups events into conversations, newest first, and stores them', () => {
     routeFetch();
-    const out = post({ idToken: 'good', action: 'list_dms' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_dms' });
     expect(out.ok).toBe(true);
     expect(out.conversations.map((c) => c.conversation_id)).toEqual(['100-200', '100-300']);
 
@@ -336,7 +336,7 @@ describe('list_dms action', () => {
 
   it('stops pagination after two pages even when a third is offered', () => {
     routeFetch();
-    post({ idToken: 'good', action: 'list_dms' });
+    post({ idToken: GOOD_ID_TOKEN, action: 'list_dms' });
     expect(dmEventsCalls()).toHaveLength(2);
     expect(String(dmEventsCalls()[1][0])).toContain('pagination_token=page2-token');
     expect(
@@ -346,7 +346,7 @@ describe('list_dms action', () => {
 
   it('does not fetch a second page when there is no next_token', () => {
     routeFetch({ dmPage1: { ...DM_PAGE1, meta: { result_count: 3 } } });
-    const out = post({ idToken: 'good', action: 'list_dms' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_dms' });
     expect(out.ok).toBe(true);
     expect(dmEventsCalls()).toHaveLength(1);
   });
@@ -354,15 +354,12 @@ describe('list_dms action', () => {
   it('fails the action when dm_events itself fails', () => {
     mockFetch.mockImplementation((url) => {
       const u = String(url);
-      if (u.includes('tokeninfo')) {
-        return fetchResponse(200, { email: 'owner@example.com', email_verified: 'true' });
-      }
       if (u.startsWith('https://api.twitter.com/2/users/me')) {
         return fetchResponse(200, ME);
       }
       return fetchResponse(403, { title: 'Forbidden', detail: 'no DM access' });
     });
-    const out = post({ idToken: 'good', action: 'list_dms' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_dms' });
     expect(out.ok).toBe(false);
     expect(out.error).toMatch(/dm_events failed/);
   });
@@ -372,7 +369,7 @@ describe('list_dms action', () => {
       ['100-200', '1800000000000000004', '1800000000000000004', '2026-11-09T04:30:00.000Z'],
     ]);
     routeFetch();
-    const out = post({ idToken: 'good', action: 'list_dms' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_dms' });
     const first = out.conversations.find((c) => c.conversation_id === '100-200');
     expect(first.unread).toBe(false);
     expect(first.needs_reply).toBe(false);
@@ -387,7 +384,7 @@ describe('list_dms action', () => {
       name === 'DRY_RUN' ? '1' : (KEYS[name] ?? null)
     );
     routeFetch();
-    const out = post({ idToken: 'good', action: 'list_dms' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_dms' });
     expect(out).toEqual({ ok: true, dry_run: true, conversations: [] });
     expect(xCalls()).toHaveLength(0);
     expect(sheets.get('dm')).toBeUndefined();
@@ -443,7 +440,7 @@ describe('mark_dm_read action', () => {
   it('creates the state row and never moves the marker backwards', () => {
     routeFetch();
     const out = post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'mark_dm_read',
       conversation_id: '100-200',
       event_id: '1800000000000000004',
@@ -459,7 +456,7 @@ describe('mark_dm_read action', () => {
     expect(row[3]).not.toBe(''); // updated_at
 
     post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'mark_dm_read',
       conversation_id: '100-200',
       event_id: '1800000000000000002',
@@ -469,7 +466,7 @@ describe('mark_dm_read action', () => {
     expect(sheets.get('dm_state').values).toHaveLength(2);
 
     post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'mark_dm_read',
       conversation_id: '100-200',
       event_id: '1800000000000000009',
@@ -479,7 +476,7 @@ describe('mark_dm_read action', () => {
 
   it('rejects missing ids without touching the sheets', () => {
     routeFetch();
-    const out = post({ idToken: 'good', action: 'mark_dm_read', conversation_id: '100-200' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'mark_dm_read', conversation_id: '100-200' });
     expect(out.ok).toBe(false);
     expect(out.error).toMatch(/event_id/);
     expect(sheets.get('dm_state')).toBeUndefined();
@@ -491,7 +488,7 @@ describe('mark_dm_read action', () => {
     );
     routeFetch();
     const out = post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'mark_dm_read',
       conversation_id: '100-200',
       event_id: '1800000000000000004',
@@ -544,7 +541,7 @@ describe('reply_dm action', () => {
   it('posts the payload, advances both state markers, and stores the sent event', () => {
     routeFetch();
     const out = post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'reply_dm',
       conversation_id: '100-200',
       text: 'ご連絡ありがとうございます',
@@ -585,7 +582,7 @@ describe('reply_dm action', () => {
       dmPost: () => fetchResponse(201, { data: { dm_conversation_id: '100-200' } }),
     });
     const out = post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'reply_dm',
       conversation_id: '100-200',
       text: 'hello',
@@ -598,7 +595,7 @@ describe('reply_dm action', () => {
   it('rejects text over 10,000 code points without calling X', () => {
     routeFetch();
     const out = post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'reply_dm',
       conversation_id: '100-200',
       text: 'あ'.repeat(10001),
@@ -611,7 +608,7 @@ describe('reply_dm action', () => {
 
   it('rejects a missing conversation_id without calling X', () => {
     routeFetch();
-    const out = post({ idToken: 'good', action: 'reply_dm', text: 'hi' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'reply_dm', text: 'hi' });
     expect(out.ok).toBe(false);
     expect(out.error).toMatch(/conversation_id/);
     expect(xCalls()).toHaveLength(0);
@@ -623,7 +620,7 @@ describe('reply_dm action', () => {
     );
     routeFetch();
     const out = post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'reply_dm',
       conversation_id: '100-200',
       text: 'hello',

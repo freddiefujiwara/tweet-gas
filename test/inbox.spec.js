@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import crypto from 'node:crypto';
 import * as Code from '../src/Code.js';
+import { GOOD_ID_TOKEN, TEST_CLIENT_ID, TEST_JWKS } from './helpers/idToken.js';
 
 // --- GAS service mocks -------------------------------------------------
 
@@ -79,6 +80,8 @@ global.Logger = { log: vi.fn() };
 
 const KEYS = {
   ALLOWED_EMAIL: 'owner@example.com',
+  GOOGLE_CLIENT_ID: TEST_CLIENT_ID,
+  GOOGLE_JWKS_JSON: TEST_JWKS,
   X_CONSUMER_KEY: 'ck',
   X_CONSUMER_SECRET: 'cs',
   X_ACCESS_TOKEN: 'at',
@@ -191,9 +194,6 @@ const SEARCH_RESULTS = {
 function routeFetch(overrides = {}) {
   mockFetch.mockImplementation((url, options) => {
     const u = String(url);
-    if (u.includes('tokeninfo')) {
-      return fetchResponse(200, { email: 'owner@example.com', email_verified: 'true' });
-    }
     if (u.startsWith('https://api.twitter.com/2/users/me')) {
       return fetchResponse(200, { data: { id: '111', username: 'freddiefujiwara' } });
     }
@@ -303,7 +303,7 @@ describe('selectConversationSearchTargets', () => {
 describe('list_comments action', () => {
   it('merges mentions and conversation replies, deduplicates and stores them', () => {
     routeFetch();
-    const out = post({ idToken: 'good', action: 'list_comments' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_comments' });
     expect(out.ok).toBe(true);
     expect(out.note).toBeUndefined();
     // Newest first; the search-only reply (1004) comes first, the
@@ -343,11 +343,11 @@ describe('list_comments action', () => {
 
   it('keeps the stored status and our_reply_id when collecting again', () => {
     routeFetch();
-    post({ idToken: 'good', action: 'list_comments' });
+    post({ idToken: GOOD_ID_TOKEN, action: 'list_comments' });
     const row = inboxRowFor('1001');
     row[8] = 'replied';
     row[9] = '2000';
-    const out = post({ idToken: 'good', action: 'list_comments' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_comments' });
     const again = out.comments.find((c) => c.comment_id === '1001');
     expect(again.status).toBe('replied');
     expect(again.our_reply_id).toBe('2000');
@@ -379,7 +379,7 @@ describe('list_comments action', () => {
       ],
     ]);
     routeFetch();
-    const out = post({ idToken: 'good', action: 'list_comments' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_comments' });
     expect(out.ok).toBe(true);
     expect(out.comments.map((c) => c.comment_id)).toEqual(['1005', '1004', '1001']);
     expect(out.comments[0]).toMatchObject({
@@ -396,7 +396,7 @@ describe('list_comments action', () => {
           errors: [{ code: 453, message: 'endpoint not available on this plan' }],
         }),
     });
-    const out = post({ idToken: 'good', action: 'list_comments' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_comments' });
     expect(out.ok).toBe(true);
     expect(out.comments.map((c) => c.comment_id)).toEqual(['1001']);
     expect(out.note).toMatch(/search/);
@@ -404,7 +404,7 @@ describe('list_comments action', () => {
 
   it('degrades with a note when even the own-posts fetch fails', () => {
     routeFetch({ ownPosts: fetchResponse(429, { errors: [{ message: 'rate limited' }] }) });
-    const out = post({ idToken: 'good', action: 'list_comments' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_comments' });
     expect(out.ok).toBe(true);
     expect(out.comments.map((c) => c.comment_id)).toEqual(['1001']);
     expect(out.note).toMatch(/mentions only/);
@@ -412,7 +412,7 @@ describe('list_comments action', () => {
 
   it('fails the action when mentions itself fails', () => {
     routeFetch({ mentions: fetchResponse(401, { title: 'Unauthorized' }) });
-    const out = post({ idToken: 'good', action: 'list_comments' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_comments' });
     expect(out.ok).toBe(false);
     expect(out.error).toMatch(/mentions failed/);
   });
@@ -422,7 +422,7 @@ describe('list_comments action', () => {
       name === 'DRY_RUN' ? '1' : (KEYS[name] ?? null)
     );
     routeFetch();
-    const out = post({ idToken: 'good', action: 'list_comments' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_comments' });
     expect(out).toEqual({ ok: true, dry_run: true, comments: [] });
     expect(xCalls()).toHaveLength(0);
     expect(sheets.get('inbox')).toBeUndefined();
@@ -485,7 +485,7 @@ describe('reply_comment action', () => {
     seedRow();
     routeFetch();
     const out = post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'reply_comment',
       comment_id: '1001',
       text: 'ありがとうございます！',
@@ -516,7 +516,7 @@ describe('reply_comment action', () => {
     seedRow();
     routeFetch();
     const out = post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'reply_comment',
       comment_id: '1001',
       text: 'a'.repeat(281),
@@ -529,7 +529,7 @@ describe('reply_comment action', () => {
 
   it('rejects a missing comment_id without calling X', () => {
     routeFetch();
-    const out = post({ idToken: 'good', action: 'reply_comment', text: 'hi' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'reply_comment', text: 'hi' });
     expect(out.ok).toBe(false);
     expect(out.error).toMatch(/comment_id/);
     expect(xCalls()).toHaveLength(0);
@@ -542,7 +542,7 @@ describe('reply_comment action', () => {
     );
     routeFetch();
     const out = post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'reply_comment',
       comment_id: '1001',
       text: 'ありがとうございます！',
@@ -709,7 +709,7 @@ describe('list_comments quote source', () => {
       ownPosts: fetchResponse(200, OWN_POSTS_QUOTED),
       quote: () => fetchResponse(200, QUOTE_RESULTS),
     });
-    const out = post({ idToken: 'good', action: 'list_comments' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_comments' });
     expect(out.ok).toBe(true);
     expect(out.note).toBeUndefined();
     // Newest first; the text-less quote (3002) is included, and
@@ -745,7 +745,7 @@ describe('list_comments quote source', () => {
         ],
       }),
     });
-    const out = post({ idToken: 'good', action: 'list_comments' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_comments' });
     expect(out.ok).toBe(true);
     expect(quoteCalls()).toHaveLength(0);
   });
@@ -763,7 +763,7 @@ describe('list_comments quote source', () => {
       });
     }
     routeFetch({ ownPosts: fetchResponse(200, { data: posts }) });
-    const out = post({ idToken: 'good', action: 'list_comments' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_comments' });
     expect(out.ok).toBe(true);
     expect(quoteCalls()).toHaveLength(Code.INBOX_QUOTE_CALLS_LIMIT);
   });
@@ -773,7 +773,7 @@ describe('list_comments quote source', () => {
       ownPosts: fetchResponse(200, OWN_POSTS_QUOTED),
       quote: () => fetchResponse(403, { errors: [{ message: 'forbidden' }] }),
     });
-    const out = post({ idToken: 'good', action: 'list_comments' });
+    const out = post({ idToken: GOOD_ID_TOKEN, action: 'list_comments' });
     expect(out.ok).toBe(true);
     // Mentions plus conversation replies are still returned.
     expect(out.comments.map((c) => c.comment_id)).toEqual(['1004', '1001']);
@@ -851,7 +851,7 @@ describe('reply_comment action with as_quote', () => {
     seedRow();
     routeFetch();
     const out = post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'reply_comment',
       comment_id: '1001',
       text: 'ありがとうございます！',
@@ -882,7 +882,7 @@ describe('reply_comment action with as_quote', () => {
     seedRow();
     routeFetch();
     const out = post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'reply_comment',
       comment_id: '1001',
       text: 'a'.repeat(281),
@@ -901,7 +901,7 @@ describe('reply_comment action with as_quote', () => {
     );
     routeFetch();
     const out = post({
-      idToken: 'good',
+      idToken: GOOD_ID_TOKEN,
       action: 'reply_comment',
       comment_id: '1001',
       text: 'ありがとうございます！',
