@@ -5,8 +5,9 @@
  * - The four API keys live in Script Properties (never in code):
  *     X_CONSUMER_KEY, X_CONSUMER_SECRET, X_ACCESS_TOKEN, X_ACCESS_TOKEN_SECRET
  * - The web app (doPost) only accepts requests carrying a Google ID token
- *   whose verified email is ALLOWED_EMAIL. Optional Script Property
- *   GOOGLE_CLIENT_ID additionally pins the token audience.
+ *   whose verified email is in ALLOWED_EMAIL. The token is verified
+ *   locally (RS256 against Google's published keys, no tokeninfo call);
+ *   the required GOOGLE_CLIENT_ID Script Property pins the audience.
  * - A comment inbox: "list_comments" collects comments on the
  *   owner's posts into an "inbox" sheet tab, and "reply_comment"
  *   answers one of them. Both use the normal user auth path below.
@@ -35,7 +36,6 @@ export const MAX_MEDIA_PER_POST = 4;
 export const MAX_MEDIA_BYTES = 5 * 1024 * 1024;
 export const MEDIA_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 export const SCREEN_NAME = 'freddiefujiwara';
-export const TOKENINFO_URL = 'https://oauth2.googleapis.com/tokeninfo';
 export const LOG_SHEET_NAME = 'log';
 export const LOG_DETAIL_MAX = 40000;
 
@@ -346,9 +346,8 @@ function fetchJson(url, options) {
   } catch (e) {
     // keep json as null; handled by caller via status code
   }
-  // Log everything the API returned. The query string is stripped because
-  // the tokeninfo URL carries the ID token itself (claims in the response
-  // body are fine to log; the credential is not). Two exceptions where
+  // Log everything the API returned. The query string is stripped so a
+  // credential can never ride into the log in a URL. Two exceptions where
   // only the status is logged: DM endpoints, whose response body must
   // never be stored anywhere (the same rule probeDmAccess follows), and
   // the OAuth2 token endpoint, whose response body IS a credential
@@ -2406,34 +2405,230 @@ export function replyDm(conversationId, text) {
   return { ok: true, conversation_id: convId, event_id: posted.event_id };
 }
 
+// --- Google ID token (JWT) local verification ---
+// Google recommends verifying ID tokens locally with its published
+// keys instead of calling tokeninfo on every sign-in (tokeninfo is
+// a debugging aid). Doing so also keeps sign-in working while the
+// account-wide UrlFetch quota is exhausted: the keys come from the
+// GOOGLE_JWKS_JSON script property (about 1 KB), then from the
+// embedded snapshot below, and UrlFetch is spent only when a token
+// arrives with an unknown kid (key rotation), in which case the
+// fresh JWKS is fetched once and saved back to the property. If
+// that fetch fails, verification fails closed; there is no
+// tokeninfo fallback.
+export const GOOGLE_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
+const GOOGLE_ISSUERS_ = ['accounts.google.com', 'https://accounts.google.com'];
+// Public keys only (fetched 2026-12-28 JST), so a fresh deploy can
+// verify sign-ins before GOOGLE_JWKS_JSON is seeded and even while
+// UrlFetch is exhausted. Rotation is handled by the fetch above.
+const EMBEDDED_GOOGLE_JWKS_ = {
+  keys: [
+    {
+      kid: '943a3a5d7d919625a454e489b75c29adab57acba',
+      kty: 'RSA',
+      alg: 'RS256',
+      use: 'sig',
+      e: 'AQAB',
+      n: 'pIpnzA2ezyEERJSxiqpLBmMeIqATH-V6iuBtKIibXEyYovujrx8niqTeO6RIyXT6uDUUv0V2kJ8V_iWYFxzXY1BqK9IfcAmjg0XUDoyTVkoyLsF0gj299LH-zw5vCvy8jmamFIZKAbKcQ5hpHvSittM1vl-6vVL-i2GxyGbMA9aY6Hq15NylS1t7ELTYfQimlnvxcb7_DM0cuS5U1SfbCZMCpKhh0nrSlYds240oxpCJOV2rBahs_Ea5c7tezS1nwVC9W_E-bR9TF6BHkC_fv-E8DcWfkI_6geaJzBhINNxBfjx-w1-WUp2Jz3YYFWEfeQjxMqu-Fg6cGxwk7V16uQ',
+    },
+    {
+      kid: '9e7b714e8bfb4ef03bac2570eb322bfb7d686ee9',
+      kty: 'RSA',
+      alg: 'RS256',
+      use: 'sig',
+      e: 'AQAB',
+      n: '7O_xgke58DhpSDJRmIMm-u4fcgxyybcqhkKLHesjVvRuhcxYWFUDkb4elTCgEZGH35JXHK0BDZzA1IDuNdum6wnHFC9emCtE0j781ZPVdpK40qBB_tCk05iJrBaeL92Ep4AznwgCUI0ETQkZHnRcHDn2u-XDlABu1a9nfi3ZNL-JYZEBioielRWvIST64Q7EADp8VglvLQTTNcIYXYSoySBlI4YLipMwJYlw49Skac2IunodvJB6z8Z8VcZKvM87uC00CZMfi6ZuIN7Qjval66BIgamM4sJ6W6aUHDFfCiDOuEQtsXo5ItWg70fItLeTpss1_pJdxkM0nzfx6ccmQQ',
+    },
+  ],
+};
+
+function base64UrlDecode_(text) {
+  if (typeof text !== 'string' || !/^[A-Za-z0-9_-]*$/.test(text)) return null;
+  if (text.length % 4 === 1) return null;
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const bytes = [];
+  let buffer = 0;
+  let bits = 0;
+  for (let i = 0; i < text.length; i++) {
+    buffer = (buffer << 6) | alphabet.indexOf(text[i]);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buffer >> bits) & 0xff);
+    }
+  }
+  return bytes;
+}
+
+function decodeJwtJson_(part) {
+  const bytes = base64UrlDecode_(part);
+  if (!bytes) return null;
+  try {
+    const escaped = bytes
+      .map((byte) => '%' + ('0' + byte.toString(16)).slice(-2))
+      .join('');
+    const parsed = JSON.parse(decodeURIComponent(escaped));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function parseJwks_(raw) {
+  let parsed = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return [];
+    }
+  }
+  const keys = parsed && Array.isArray(parsed.keys) ? parsed.keys : [];
+  return keys.filter((key) => key
+    && key.kty === 'RSA'
+    && (key.use === undefined || key.use === 'sig')
+    && (key.alg === undefined || key.alg === 'RS256')
+    && typeof key.kid === 'string' && key.kid
+    && typeof key.n === 'string' && key.n
+    && typeof key.e === 'string' && key.e);
+}
+
+function findJwk_(keys, kid) {
+  return keys.find((key) => key.kid === kid) || null;
+}
+
+function googleSigningKey_(kid) {
+  const props = PropertiesService.getScriptProperties();
+  const stored = findJwk_(parseJwks_(props.getProperty('GOOGLE_JWKS_JSON')), kid);
+  if (stored) return stored;
+  const embedded = findJwk_(parseJwks_(EMBEDDED_GOOGLE_JWKS_), kid);
+  if (embedded) return embedded;
+  // Unknown kid: the keys have rotated. Fetch the current JWKS
+  // once (the only UrlFetch this verification ever spends) and
+  // cache it in the script property for later sign-ins.
+  try {
+    const res = meteredFetch_(GOOGLE_JWKS_URL, { muteHttpExceptions: true });
+    if (res.getResponseCode() !== 200) return null;
+    const text = res.getContentText();
+    const keys = parseJwks_(text);
+    if (!keys.length) return null;
+    props.setProperty('GOOGLE_JWKS_JSON', text);
+    return findJwk_(keys, kid);
+  } catch (err) {
+    return null;
+  }
+}
+
+function bytesToBigInt_(bytes) {
+  let value = BigInt(0);
+  for (const byte of bytes) value = value * BigInt(256) + BigInt(byte);
+  return value;
+}
+
+function bigIntToBytes_(value, length) {
+  const bytes = new Array(length).fill(0);
+  let rest = value;
+  for (let i = length - 1; i >= 0 && rest > BigInt(0); i--) {
+    bytes[i] = Number(rest % BigInt(256));
+    rest /= BigInt(256);
+  }
+  return rest === BigInt(0) ? bytes : null;
+}
+
+function modPow_(base, exponent, modulus) {
+  let result = BigInt(1);
+  let factor = base % modulus;
+  let exp = exponent;
+  while (exp > BigInt(0)) {
+    if (exp % BigInt(2) === BigInt(1)) result = (result * factor) % modulus;
+    exp /= BigInt(2);
+    if (exp > BigInt(0)) factor = (factor * factor) % modulus;
+  }
+  return result;
+}
+
+// RS256 = RSASSA-PKCS1-v1_5 with SHA-256. The expected encoded
+// message is built in full and compared byte for byte, so padding
+// tricks have nowhere to hide.
+const SHA256_DIGEST_INFO_PREFIX_ = [
+  0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+  0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+];
+
+function verifyRs256_(signingInput, signature, key) {
+  const modulusBytes = base64UrlDecode_(key.n);
+  const exponentBytes = base64UrlDecode_(key.e);
+  if (!modulusBytes || !exponentBytes) return false;
+  if (signature.length !== modulusBytes.length) return false;
+  const modulus = bytesToBigInt_(modulusBytes);
+  const exponent = bytesToBigInt_(exponentBytes);
+  const signatureValue = bytesToBigInt_(signature);
+  if (modulus <= BigInt(0) || exponent <= BigInt(0) || signatureValue >= modulus) {
+    return false;
+  }
+  const encoded = bigIntToBytes_(
+    modPow_(signatureValue, exponent, modulus),
+    modulusBytes.length,
+  );
+  if (!encoded) return false;
+  // The signing input is ASCII, so the default UTF-8 digest applies.
+  const digest = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    signingInput
+  ).map((byte) => byte & 0xff);
+  const tail = SHA256_DIGEST_INFO_PREFIX_.concat(digest);
+  const paddingLength = modulusBytes.length - tail.length - 3;
+  if (paddingLength < 8) return false;
+  const expected = [0x00, 0x01]
+    .concat(new Array(paddingLength).fill(0xff))
+    .concat([0x00], tail);
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= encoded[i] ^ expected[i];
+  return diff === 0;
+}
+
 /**
- * Verifies a Google ID token. Returns the token payload when the token is
- * valid, email-verified, and the email is ALLOWED_EMAIL; otherwise null.
+ * Verifies a Google ID token locally (RS256 against Google's
+ * published keys; tokeninfo is never called). Returns the token
+ * claims when the signature, issuer, audience (the required
+ * GOOGLE_CLIENT_ID script property), expiry window, and verified
+ * email all check out and the email is in ALLOWED_EMAIL (a
+ * comma-separated script property; unset means no email matches,
+ * fail-closed). Otherwise null.
  */
 export function verifyIdToken(idToken) {
-  if (!idToken) return null;
-  const { code, json } = fetchJson(
-    `${TOKENINFO_URL}?id_token=${encodeURIComponent(idToken)}`,
-    { method: 'get' }
-  );
-  if (code !== 200 || !json) return null;
-  const emailVerified = json.email_verified === true || json.email_verified === 'true';
-  if (!emailVerified) return null;
-  // The owner's emails live in the ALLOWED_EMAIL script property, not in
-  // code: a comma-separated list, any of which may match. An unset
-  // property means no email matches (fail-closed).
+  if (typeof idToken !== 'string' || !idToken) return null;
+  const parts = idToken.split('.');
+  if (parts.length !== 3) return null;
+  const header = decodeJwtJson_(parts[0]);
+  const payload = decodeJwtJson_(parts[1]);
+  const signature = base64UrlDecode_(parts[2]);
+  if (!header || !payload || !signature || !signature.length) return null;
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    return null;
+  }
+  if (!GOOGLE_ISSUERS_.includes(payload.iss)) return null;
+  const clientId = PropertiesService.getScriptProperties().getProperty('GOOGLE_CLIENT_ID');
+  if (!clientId || payload.aud !== clientId) return null;
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSeconds - 60) return null;
+  if (payload.nbf !== undefined
+    && (typeof payload.nbf !== 'number' || payload.nbf > nowSeconds + 60)) return null;
+  if (payload.iat !== undefined
+    && (typeof payload.iat !== 'number' || payload.iat > nowSeconds + 300)) return null;
+  if (payload.email_verified !== true && payload.email_verified !== 'true') return null;
   const allowedEmails = String(
     PropertiesService.getScriptProperties().getProperty('ALLOWED_EMAIL') || ''
   )
     .split(',')
     .map((v) => v.trim().toLowerCase())
     .filter((v) => v.length > 0);
-  if (!allowedEmails.includes(String(json.email || '').toLowerCase())) return null;
-  const clientId = PropertiesService.getScriptProperties().getProperty('GOOGLE_CLIENT_ID');
-  if (clientId && json.aud !== clientId) return null;
-  return json;
+  if (!allowedEmails.includes(String(payload.email || '').toLowerCase())) return null;
+  const key = googleSigningKey_(header.kid);
+  if (!key) return null;
+  if (!verifyRs256_(parts[0] + '.' + parts[1], signature, key)) return null;
+  return payload;
 }
-
 function jsonOutput(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(
     ContentService.MimeType.JSON

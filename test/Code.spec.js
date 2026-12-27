@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import crypto from 'node:crypto';
 import * as Code from '../src/Code.js';
+import { GOOD_ID_TOKEN, TEST_CLIENT_ID, TEST_JWKS, makeIdToken } from './helpers/idToken.js';
 
 // --- GAS service mocks -------------------------------------------------
 
@@ -106,6 +107,8 @@ global.Logger = { log: vi.fn() };
 
 const KEYS = {
   ALLOWED_EMAIL: 'owner@example.com',
+  GOOGLE_CLIENT_ID: TEST_CLIENT_ID,
+  GOOGLE_JWKS_JSON: TEST_JWKS,
   X_CONSUMER_KEY: 'ck',
   X_CONSUMER_SECRET: 'cs',
   X_ACCESS_TOKEN: 'at',
@@ -204,67 +207,97 @@ describe('getTweet', () => {
 });
 
 describe('verifyIdToken', () => {
-  it('accepts the allowed verified email', () => {
-    mockFetch.mockReturnValue(
-      fetchResponse(200, { email: 'owner@example.com', email_verified: 'true', aud: 'cid' })
-    );
-    mockGetProperty.mockImplementation((name) => (name === 'GOOGLE_CLIENT_ID' ? 'cid' : KEYS[name] ?? null));
-    const payload = Code.verifyIdToken('token');
+  it('accepts the allowed verified email with no UrlFetch (known kid)', () => {
+    mockFetch.mockImplementation(() => { throw new Error('UrlFetch must not be called'); });
+    const payload = Code.verifyIdToken(GOOD_ID_TOKEN);
     expect(payload.email).toBe('owner@example.com');
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   it('rejects every email when the ALLOWED_EMAIL property is unset (fail-closed)', () => {
-    mockFetch.mockReturnValue(
-      fetchResponse(200, { email: 'owner@example.com', email_verified: 'true', aud: 'cid' })
-    );
     mockGetProperty.mockImplementation((name) => (name === 'ALLOWED_EMAIL' ? null : KEYS[name] ?? null));
-    expect(Code.verifyIdToken('token')).toBeNull();
+    expect(Code.verifyIdToken(GOOD_ID_TOKEN)).toBeNull();
   });
 
   it('accepts any email from a comma-separated ALLOWED_EMAIL list', () => {
-    mockFetch.mockReturnValue(
-      fetchResponse(200, { email: 'second@example.com', email_verified: 'true', aud: 'cid' })
-    );
     mockGetProperty.mockImplementation((name) =>
-      name === 'ALLOWED_EMAIL'
-        ? 'owner@example.com, second@example.com'
-        : name === 'GOOGLE_CLIENT_ID'
-          ? 'cid'
-          : (KEYS[name] ?? null)
+      name === 'ALLOWED_EMAIL' ? 'owner@example.com, second@example.com' : (KEYS[name] ?? null)
     );
-    const payload = Code.verifyIdToken('token');
+    const payload = Code.verifyIdToken(makeIdToken({ email: 'second@example.com' }));
     expect(payload.email).toBe('second@example.com');
   });
 
-  it('rejects other emails', () => {
-    mockFetch.mockReturnValue(
-      fetchResponse(200, { email: 'someone@example.com', email_verified: 'true' })
-    );
-    expect(Code.verifyIdToken('token')).toBeNull();
+  it('rejects other emails, unverified email, wrong issuer and wrong audience', () => {
+    expect(Code.verifyIdToken(makeIdToken({ email: 'someone@example.com' }))).toBeNull();
+    expect(Code.verifyIdToken(makeIdToken({ email_verified: false }))).toBeNull();
+    expect(Code.verifyIdToken(makeIdToken({ iss: 'https://example.invalid' }))).toBeNull();
+    expect(Code.verifyIdToken(makeIdToken({ aud: 'other' }))).toBeNull();
+    mockGetProperty.mockImplementation((name) => (name === 'GOOGLE_CLIENT_ID' ? null : KEYS[name] ?? null));
+    expect(Code.verifyIdToken(GOOD_ID_TOKEN)).toBeNull();
   });
 
-  it('rejects unverified email', () => {
-    mockFetch.mockReturnValue(
-      fetchResponse(200, { email: 'owner@example.com', email_verified: 'false' })
-    );
-    expect(Code.verifyIdToken('token')).toBeNull();
+  it('rejects expired, not-yet-valid, future-issued and non-RS256 tokens', () => {
+    const now = Math.floor(Date.now() / 1000);
+    expect(Code.verifyIdToken(makeIdToken({ exp: now - 3600 }))).toBeNull();
+    expect(Code.verifyIdToken(makeIdToken({ nbf: now + 3600 }))).toBeNull();
+    expect(Code.verifyIdToken(makeIdToken({ iat: now + 3600 }))).toBeNull();
+    expect(Code.verifyIdToken(makeIdToken({}, { alg: 'HS256' }))).toBeNull();
+    expect(Code.verifyIdToken(makeIdToken({}, { kid: '' }))).toBeNull();
   });
 
-  it('rejects wrong audience when GOOGLE_CLIENT_ID is set', () => {
-    mockFetch.mockReturnValue(
-      fetchResponse(200, { email: 'owner@example.com', email_verified: 'true', aud: 'other' })
-    );
-    mockGetProperty.mockImplementation((name) => (name === 'GOOGLE_CLIENT_ID' ? 'cid' : KEYS[name] ?? null));
-    expect(Code.verifyIdToken('token')).toBeNull();
-  });
-
-  it('rejects invalid token responses', () => {
-    mockFetch.mockReturnValue(fetchResponse(400, { error: 'invalid' }));
+  it('rejects a tampered signature and malformed tokens', () => {
+    const [head, body, signature] = GOOD_ID_TOKEN.split('.');
+    const tampered = [head, body, (signature[0] === 'a' ? 'b' : 'a') + signature.slice(1)].join('.');
+    expect(Code.verifyIdToken(tampered)).toBeNull();
+    expect(Code.verifyIdToken('a.b.c')).toBeNull();
+    expect(Code.verifyIdToken('!!!!.x.y')).toBeNull();
     expect(Code.verifyIdToken('bad')).toBeNull();
     expect(Code.verifyIdToken('')).toBeNull();
+    expect(Code.verifyIdToken(null)).toBeNull();
+  });
+
+  it('fetches and caches the JWKS once for an unknown kid, then stays local', () => {
+    const store = { ...KEYS, GOOGLE_JWKS_JSON: JSON.stringify({ keys: [] }) };
+    mockGetProperty.mockImplementation((name) => store[name] ?? null);
+    global.PropertiesService = {
+      getScriptProperties: () => ({
+        getProperty: mockGetProperty,
+        setProperty: (name, value) => { store[name] = String(value); },
+      }),
+    };
+    mockFetch.mockReturnValue(fetchResponse(200, TEST_JWKS));
+    expect(Code.verifyIdToken(GOOD_ID_TOKEN).email).toBe('owner@example.com');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFetch.mock.calls[0][0]).toBe('https://www.googleapis.com/oauth2/v3/certs');
+    expect(store.GOOGLE_JWKS_JSON).toBe(TEST_JWKS);
+    mockFetch.mockImplementation(() => { throw new Error('UrlFetch must not be called'); });
+    expect(Code.verifyIdToken(GOOD_ID_TOKEN).email).toBe('owner@example.com');
+  });
+
+  it('fails closed for an unknown kid when the JWKS fetch fails', () => {
+    mockGetProperty.mockImplementation((name) =>
+      name === 'GOOGLE_JWKS_JSON' ? JSON.stringify({ keys: [] }) : (KEYS[name] ?? null));
+    mockFetch.mockImplementation(() => { throw new Error('quota exhausted'); });
+    expect(Code.verifyIdToken(GOOD_ID_TOKEN)).toBeNull();
+    mockFetch.mockReturnValue(fetchResponse(503, {}));
+    expect(Code.verifyIdToken(GOOD_ID_TOKEN)).toBeNull();
+    mockGetProperty.mockImplementation((name) =>
+      name === 'GOOGLE_JWKS_JSON' ? 'not json' : (KEYS[name] ?? null));
+    mockFetch.mockReturnValue(fetchResponse(200, 'not json'));
+    expect(Code.verifyIdToken(GOOD_ID_TOKEN)).toBeNull();
+  });
+
+  it('uses the embedded JWKS snapshot before fetching (known embedded kid)', () => {
+    mockGetProperty.mockImplementation((name) =>
+      name === 'GOOGLE_JWKS_JSON' ? null : (KEYS[name] ?? null));
+    mockFetch.mockImplementation(() => { throw new Error('UrlFetch must not be called'); });
+    // Signed by the test key, so verification fails, but the embedded
+    // snapshot supplies the key without any UrlFetch.
+    const token = makeIdToken({}, { kid: '943a3a5d7d919625a454e489b75c29adab57acba' });
+    expect(Code.verifyIdToken(token)).toBeNull();
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 });
-
 describe('doPost', () => {
   const event = (obj) => ({ postData: { contents: JSON.stringify(obj) } });
 
@@ -276,10 +309,9 @@ describe('doPost', () => {
 
   it('posts and verifies for the allowed user', () => {
     mockFetch
-      .mockReturnValueOnce(fetchResponse(200, { email: 'owner@example.com', email_verified: 'true' }))
       .mockReturnValueOnce(fetchResponse(201, { data: { id: '555', text: 'hi' } }))
       .mockReturnValueOnce(fetchResponse(200, { data: { id: '555', text: 'hi' } }));
-    const out = Code.doPost(event({ idToken: 'good', text: 'hi' }));
+    const out = Code.doPost(event({ idToken: GOOD_ID_TOKEN, text: 'hi' }));
     const body = JSON.parse(out.text);
     expect(body.ok).toBe(true);
     expect(body.id).toBe('555');
@@ -322,14 +354,17 @@ describe('spreadsheet logging', () => {
     expect(detail).not.toContain('secret dm body');
   });
 
-  it('strips the query string (ID token) from logged URLs', () => {
-    mockFetch.mockReturnValue(
-      fetchResponse(200, { email: 'owner@example.com', email_verified: 'true' })
-    );
-    Code.verifyIdToken('SECRET_TOKEN_VALUE');
+  it('strips the query string from logged URLs', () => {
+    mockFetch.mockReturnValue(fetchResponse(200, { data: { id: '1', text: 'x' } }));
+    Code.signedGet('/tweets/1', { secret: 'SECRET_TOKEN_VALUE' }, {
+      consumerKey: 'ck',
+      consumerSecret: 'cs',
+      accessToken: 'at',
+      accessTokenSecret: 'ats',
+    });
     const detail = JSON.parse(appendedRows[0][2]);
-    expect(detail.url).toBe('https://oauth2.googleapis.com/tokeninfo');
-    expect(detail.response).not.toContain('SECRET_TOKEN_VALUE');
+    expect(detail.url).toBe('https://api.twitter.com/2/tweets/1');
+    expect(appendedRows[0][2]).not.toContain('SECRET_TOKEN_VALUE');
   });
 
   it('creates the log sheet with a header when missing', () => {
@@ -366,12 +401,9 @@ describe('doPost share sessions', () => {
   const shareHashOf = (token) =>
     crypto.createHash('sha256').update(String(token), 'utf8').digest('hex');
 
-  // Routes fetches by URL: tokeninfo for auth, X API for posting.
+  // Auth is local (seeded JWKS), so fetches are X API only.
   function mockAllFetches() {
     mockFetch.mockImplementation((url, options) => {
-      if (String(url).includes('tokeninfo')) {
-        return fetchResponse(200, { email: 'owner@example.com', email_verified: 'true' });
-      }
       if (options && options.method === 'post') {
         return fetchResponse(201, { data: { id: '555', text: 'hi' } });
       }
@@ -381,7 +413,7 @@ describe('doPost share sessions', () => {
 
   const issueToken = () => {
     mockAllFetches();
-    const result = post({ idToken: 'good', action: 'issue_share' });
+    const result = post({ idToken: GOOD_ID_TOKEN, action: 'issue_share' });
     expect(result.ok).toBe(true);
     return result.share_token;
   };
@@ -405,7 +437,7 @@ describe('doPost share sessions', () => {
   it('issues a 30-day share session and stores only its hash', () => {
     const before = Date.now();
     mockAllFetches();
-    const result = post({ idToken: 'good', action: 'issue_share' });
+    const result = post({ idToken: GOOD_ID_TOKEN, action: 'issue_share' });
     expect(result.ok).toBe(true);
     expect(result.ttl_seconds).toBe(30 * 24 * 60 * 60);
     expect(result.share_token).toMatch(/^[0-9a-f]{64}$/);
@@ -423,7 +455,7 @@ describe('doPost share sessions', () => {
     shareValues = [];
     shareSheetExists = false;
     mockAllFetches();
-    const result = post({ idToken: 'good', action: 'issue_share' });
+    const result = post({ idToken: GOOD_ID_TOKEN, action: 'issue_share' });
     expect(result.ok).toBe(true);
     expect(shareValues[0]).toEqual(SHARE_HEADERS);
     expect(shareValues).toHaveLength(2);
@@ -461,7 +493,7 @@ describe('doPost share sessions', () => {
       ok: true,
       _share: { expires_at: shareValues[1][2] },
     });
-    // Only the issue-time tokeninfo fetch plus none for posting.
+    // Issue-time auth is local; no X post fetch for the share link.
     const postCalls = mockFetch.mock.calls.filter(
       ([url]) => String(url) === 'https://api.twitter.com/2/tweets'
     );
@@ -510,7 +542,7 @@ describe('doPost share sessions', () => {
   it('revokes the active session via the revoke action', () => {
     const token = issueToken();
     mockAllFetches();
-    expect(post({ idToken: 'good', action: 'revoke_share' })).toEqual({
+    expect(post({ idToken: GOOD_ID_TOKEN, action: 'revoke_share' })).toEqual({
       ok: true,
       revoked: true,
     });
@@ -529,9 +561,6 @@ describe('doPost owner sessions', () => {
 
   function mockAllFetches() {
     mockFetch.mockImplementation((url, options) => {
-      if (String(url).includes('tokeninfo')) {
-        return fetchResponse(200, { email: 'owner@example.com', email_verified: 'true' });
-      }
       if (options && options.method === 'post') {
         return fetchResponse(201, { data: { id: '555', text: 'hi' } });
       }
@@ -541,7 +570,7 @@ describe('doPost owner sessions', () => {
 
   const exchange = () => {
     mockAllFetches();
-    const result = post({ idToken: 'good', action: 'exchange_session' });
+    const result = post({ idToken: GOOD_ID_TOKEN, action: 'exchange_session' });
     expect(result.ok).toBe(true);
     return result.session_token;
   };
@@ -556,7 +585,7 @@ describe('doPost owner sessions', () => {
 
   it('issues a 30-day owner session and stores only its hash', () => {
     const token = exchange();
-    const result = post({ idToken: 'good', action: 'exchange_session' });
+    const result = post({ idToken: GOOD_ID_TOKEN, action: 'exchange_session' });
     expect(result.ttl_seconds).toBe(30 * 24 * 60 * 60);
     expect(token).toMatch(/^[0-9a-f]{64}$/);
     expect(ownerValues).toHaveLength(3);
@@ -646,12 +675,9 @@ describe('staging environment separation', () => {
     const event = (obj) => ({ postData: { contents: JSON.stringify(obj) } });
     mockGetProperty.mockImplementation((name) => (name === 'DRY_RUN' ? 'true' : (KEYS[name] ?? null)));
     mockFetch.mockImplementation((url) => {
-      if (String(url).startsWith('https://oauth2.googleapis.com/tokeninfo')) {
-        return fetchResponse(200, { email: 'owner@example.com', email_verified: 'true' });
-      }
       throw new Error('unexpected fetch: ' + url);
     });
-    const out = Code.doPost(event({ idToken: 'tok', text: 'hello dry' }));
+    const out = Code.doPost(event({ idToken: GOOD_ID_TOKEN, text: 'hello dry' }));
     expect(JSON.parse(out.text)).toMatchObject({
       ok: true,
       id: 'dry-run',

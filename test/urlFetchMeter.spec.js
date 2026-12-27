@@ -1,6 +1,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import crypto from 'node:crypto';
+import { makeIdToken, TEST_CLIENT_ID, TEST_JWKS } from './helpers/idToken.js';
 
 // UrlFetch meter: in-memory pending counts, batched flush to script
 // properties, and urlfetch_stats reads (owner auth or the dedicated
@@ -436,14 +437,16 @@ describe('urlfetch_stats auth (tweet-gas)', { timeout: 20000 }, () => {
   });
 
   it('allows a verified owner ID token and flushes pending first', async () => {
-    fetchImpl = () => ({
-      getResponseCode: () => 200,
-      getContentText: () => JSON.stringify({ email: 'owner@example.com', email_verified: true }),
+    fetchImpl = () => { throw new Error('UrlFetch must not be called'); };
+    const Code = await load({
+      ALLOWED_EMAIL: 'owner@example.com',
+      GOOGLE_CLIENT_ID: TEST_CLIENT_ID,
+      GOOGLE_JWKS_JSON: TEST_JWKS,
+      'urlfetch_count_2026-12-22': '9',
     });
-    const Code = await load({ ALLOWED_EMAIL: 'owner@example.com', 'urlfetch_count_2026-12-22': '9' });
-    const result = post(Code, { action: 'urlfetch_stats', idToken: 'good' });
-    // 9 stored + 1 for the tokeninfo verification fetch itself.
-    expect(result).toEqual({ ok: true, counts: { '2026-12-22': 10 } });
+    const result = post(Code, { action: 'urlfetch_stats', idToken: makeIdToken() });
+    // Local JWT verification spends no UrlFetch, so the count stays 9.
+    expect(result).toEqual({ ok: true, counts: { '2026-12-22': 9 } });
   });
 
   it('allows a live owner session', async () => {
